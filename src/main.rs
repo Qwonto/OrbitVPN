@@ -1,8 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod diagnostics;
 mod dns;
 mod globe;
+mod import_ui;
 mod preferences;
 mod probe;
+mod review;
 mod runtime;
 mod setup;
 mod subscription;
@@ -154,6 +157,59 @@ fn action(ui: &mut Ui, text: &str, primary: bool, size: Vec2) -> Response {
     .inner
 }
 
+fn copy_diagnostic_report(ui: &mut Ui, preview: &str) -> Response {
+    let response = action(ui, "Копировать отчёт", false, vec2(160., 34.));
+    if response.clicked() {
+        ui.ctx().copy_text(preview.to_owned());
+    }
+    response
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_clipboard_requires_a_click_and_uses_the_preview() {
+    use eframe::egui::{Event as Input, OutputCommand};
+
+    let report = diagnostics::Report {
+        selected_mode: diagnostics::Mode::Proxy,
+        session: None,
+        last_attempt: diagnostics::Attempt::Unsuccessful,
+        worker_available: true,
+        operation_pending: false,
+    }
+    .render();
+    let context = Context::default();
+    let frame = |events| RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 300.))),
+        events,
+        ..Default::default()
+    };
+    let mut button = Rect::NOTHING;
+    let preview = context.run_ui(frame(vec![]), |ui| {
+        button = copy_diagnostic_report(ui, &report).rect;
+    });
+    assert!(preview.platform_output.commands.is_empty());
+
+    let pos = button.center();
+    let pointer = |pressed| Input::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let press = context.run_ui(frame(vec![Input::PointerMoved(pos), pointer(true)]), |ui| {
+        copy_diagnostic_report(ui, &report);
+    });
+    assert!(press.platform_output.commands.is_empty());
+    let release = context.run_ui(frame(vec![pointer(false)]), |ui| {
+        copy_diagnostic_report(ui, &report);
+    });
+    assert!(matches!(
+        release.platform_output.commands.as_slice(),
+        [OutputCommand::CopyText(text)] if text == &report
+    ));
+}
+
 fn rail_button(ui: &mut Ui, kind: Icon, title: &str, active: bool) -> Response {
     let button = ui.add_sized(
         [43., 43.],
@@ -235,8 +291,11 @@ struct Orbit {
     source: String,
     preferences: Preferences,
     import_open: bool,
+    import_review: Option<Box<review::Review>>,
     pending: Option<&'static str>,
     notice: Option<(String, bool)>,
+    last_connection_attempt: diagnostics::Attempt,
+    last_copied_report: Option<diagnostics::Report>,
     mode: Mode,
     motion: bool,
     worker: Option<thread::JoinHandle<()>>,
@@ -383,9 +442,10 @@ impl Orbit {
             active: None,
             preview: None,
             filter: String::new(),
-            source: preferences.source.clone(),
+            source: String::new(),
             preferences,
             import_open: false,
+            import_review: None,
             pending: None,
             notice: if load_error {
                 Some(("Не удалось прочитать сохранённую подписку.".into(), true))
@@ -394,6 +454,8 @@ impl Orbit {
                     .as_ref()
                     .map(|_| ("Демонстрационный список серверов".into(), false))
             },
+            last_connection_attempt: diagnostics::Attempt::default(),
+            last_copied_report: None,
             mode: Mode::default(),
             motion: true,
             send,
@@ -404,8 +466,15 @@ impl Orbit {
         }
     }
 
-    fn receive(&mut self) {
+    fn receive(&mut self, ctx: &Context) {
         while let Ok(event) = self.events.try_recv() {
+            if let Event::Connected(result) = &event {
+                self.last_connection_attempt = match result {
+                    Ok(connection) if connection.verified => diagnostics::Attempt::Verified,
+                    Ok(_) => diagnostics::Attempt::Unverified,
+                    Err(_) => diagnostics::Attempt::Unsuccessful,
+                };
+            }
             if !matches!(
                 &event,
                 Event::Latency(..)
@@ -417,30 +486,25 @@ impl Orbit {
                 self.pending = None;
             }
             match event {
-                Event::Imported(Ok(result)) => {
-                    let total = result.nodes.len();
+                Event::Inspected(Ok(review)) => {
+                    self.import_review = Some(review);
+                    self.notice = None;
+                }
+                Event::Applied(Ok(preferences)) => {
+                    let result = preferences
+                        .subscription
+                        .clone()
+                        .expect("checked non-empty import");
                     self.notice = Some((
-                        format!("Импортировано: {total}. Пропущено: {}.", result.rejected),
+                        format!("Подписка сохранена. Серверов: {}.", result.nodes.len()),
                         false,
                     ));
-                    self.preferences.source = self.source.trim().to_owned();
-                    self.preferences.subscription = Some(result.clone());
-                    self.preferences.refreshed_at = preferences::unix_seconds();
-                    self.update_refresh_policy();
-                    if self.preferences.save().is_err() {
-                        self.notice = Some((
-                            "Подписка импортирована, но сохранить её не удалось.".into(),
-                            true,
-                        ));
-                    }
-                    self.groups = server_groups(total, result.groups);
-                    self.ping = vec![Ping::Untested; total];
-                    self.nodes = result.nodes;
-                    self.filter.clear();
-                    self.selected = Some(0);
+                    self.preferences = preferences;
                     self.selected_group = None;
+                    self.replace_pool(result);
+                    self.filter.clear();
                     self.preview = None;
-                    self.import_open = false;
+                    self.dismiss_import(ctx);
                 }
                 Event::Refreshed {
                     source,
@@ -451,7 +515,12 @@ impl Orbit {
                         continue;
                     }
                     match result {
-                        Ok(subscription) => self.apply_refresh(subscription, manual),
+                        Ok(subscription) => {
+                            self.apply_refresh(subscription, manual);
+                            if self.import_review.take().is_some() {
+                                self.notice = Some((review::STALE.into(), true));
+                            }
+                        }
                         Err(error) if manual => {
                             self.notice = Some((format!("{error} Список серверов сохранён."), true))
                         }
@@ -516,7 +585,9 @@ impl Orbit {
                         self.notice = Some(("Xray остановился. Подключение закрыто.".into(), true));
                     }
                 }
-                Event::Imported(Err(error)) | Event::Connected(Err(error)) => {
+                Event::Inspected(Err(error))
+                | Event::Applied(Err(error))
+                | Event::Connected(Err(error)) => {
                     self.scan = None;
                     self.notice = Some((error, true));
                 }
@@ -530,7 +601,7 @@ impl Orbit {
             .send(Message::RefreshPolicy(refresh_policy(&self.preferences)));
     }
 
-    fn apply_refresh(&mut self, result: subscription::Subscription, manual: bool) {
+    fn replace_pool(&mut self, result: subscription::Subscription) {
         let previous: std::collections::HashMap<_, _> = self
             .nodes
             .iter()
@@ -545,8 +616,6 @@ impl Orbit {
             .selected_group
             .and_then(|index| self.groups.get(index))
             .map(|group| group.name.clone());
-        self.preferences.refreshed_at = preferences::unix_seconds();
-        self.preferences.subscription = Some(result.clone());
         self.nodes = result.nodes;
         self.groups = server_groups(self.nodes.len(), result.groups);
         self.ping = self
@@ -559,10 +628,16 @@ impl Orbit {
         self.selected = if self.selected_group.is_none() {
             selected
                 .and_then(|id| self.nodes.iter().position(|node| node.id() == id))
-                .or(Some(0))
+                .or_else(|| (!self.nodes.is_empty()).then_some(0))
         } else {
             None
         };
+    }
+
+    fn apply_refresh(&mut self, result: subscription::Subscription, manual: bool) {
+        self.preferences.refreshed_at = preferences::unix_seconds();
+        self.preferences.subscription = Some(result.clone());
+        self.replace_pool(result);
         if self.preferences.save().is_err() {
             self.notice = Some((
                 "Подписка обновилась, но сохранить её не удалось.".into(),
@@ -909,10 +984,14 @@ impl Orbit {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                    if action(ui, "+  Подписка", false, vec2(118., 36.)).clicked() {
-                        self.import_open = true;
-                        self.notice = None;
-                    }
+                    ui.add_enabled_ui(self.active.is_none(), |ui| {
+                        if action(ui, "+  Подписка", false, vec2(118., 36.)).clicked() {
+                            self.import_open = true;
+                            self.notice = None;
+                        }
+                    })
+                    .response
+                    .on_disabled_hover_text(review::BUSY);
                     if self.preferences.source.starts_with("https://")
                         && action(ui, "Обновить", false, vec2(94., 36.)).clicked()
                     {
@@ -1196,6 +1275,52 @@ impl Orbit {
         }
     }
 
+    fn diagnostics_panel(&mut self, ui: &mut Ui) {
+        Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1_f32, FRAME))
+            .corner_radius(12)
+            .inner_margin(17)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                CollapsingHeader::new(RichText::new("Диагностика подключения").size(17.).strong())
+                    .id_salt("connection-diagnostics")
+                    .show(ui, |ui| {
+                        let mode = |value| match value {
+                            Mode::Tunnel => diagnostics::Mode::Tunnel,
+                            Mode::Proxy => diagnostics::Mode::Proxy,
+                        };
+                        let report = diagnostics::Report {
+                            selected_mode: mode(self.mode),
+                            session: self.active.as_ref().map(|active| diagnostics::Session {
+                                mode: mode(active.connection.mode),
+                                verified_on_start: active.connection.verified,
+                            }),
+                            last_attempt: self.last_connection_attempt,
+                            worker_available: self
+                                .worker
+                                .as_ref()
+                                .is_some_and(|worker| !worker.is_finished()),
+                            operation_pending: self.pending.is_some(),
+                        };
+                        label(
+                            ui,
+                            "Только состояние клиента. Без адресов, имён серверов, подписок, ключей и журналов.",
+                            12.5,
+                            DIM,
+                        );
+                        let preview = report.render();
+                        ui.add(Label::new(RichText::new(&preview).monospace().size(12.)).wrap());
+                        if copy_diagnostic_report(ui, &preview).clicked() {
+                            self.last_copied_report = Some(report);
+                        }
+                        if self.last_copied_report == Some(report) {
+                            label(ui, "Отчёт скопирован.", 12., MINT);
+                        }
+                    });
+            });
+    }
+
     fn settings_panel(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("Настройки").size(30.).strong());
         ui.add_space(12.);
@@ -1311,6 +1436,8 @@ impl Orbit {
                     self.nodes[index].country = pick;
                 }
             });
+        ui.add_space(10.);
+        self.diagnostics_panel(ui);
         ui.add_space(12.);
         label(
             ui,
@@ -1323,59 +1450,79 @@ impl Orbit {
         }
     }
 
+    fn dismiss_import(&mut self, ctx: &Context) {
+        self.import_open = false;
+        self.import_review = None;
+        self.source = String::new();
+        import_ui::forget(ctx);
+    }
+
     fn import_modal(&mut self, ctx: &Context) {
-        let modal = Modal::new(Id::new("subscription-modal")).show(ctx, |ui| {
-            ui.set_width(440.);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Подписка VLESS").size(23.).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if rail_button(ui, Icon::Close, "Закрыть", false).clicked()
-                        && self.pending.is_none()
-                    {
-                        self.import_open = false;
-                    }
+        let mut close = false;
+        let frame = Frame::window(&ctx.global_style())
+            .fill(SURFACE)
+            .stroke(Stroke::new(1_f32, Color32::from_rgb(46, 69, 75)))
+            .corner_radius(17)
+            .inner_margin(21);
+        let modal = Modal::new(Id::new("subscription-modal"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(448.);
+                ui.horizontal(|ui| {
+                    let title = if self.import_review.is_some() {
+                        "Изменения в подписке"
+                    } else {
+                        "Подписка VLESS"
+                    };
+                    ui.label(RichText::new(title).size(23.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                            close = rail_button(ui, Icon::Close, "Отмена", false).clicked();
+                        });
+                    });
                 });
-            });
-            label(
-                ui,
-                "HTTPS-адрес, vless://, список ссылок или конфигурация Mihomo.",
-                13.,
-                DIM,
-            );
-            ui.add_space(5.);
-            ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                ui.add(
-                    TextEdit::multiline(&mut self.source)
-                        .desired_rows(5)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("https://…"),
-                );
-            });
-            if let Some((note, error)) = &self.notice {
-                label(ui, note, 12., if *error { ALERT } else { DIM });
-            }
-            ui.add_space(5.);
-            ui.add_enabled_ui(
-                self.pending.is_none() && !self.source.trim().is_empty(),
-                |ui| {
-                    if action(ui, "Импортировать", true, vec2(154., 38.)).clicked() {
-                        self.request(Message::Import(self.source.clone()), "Загружаю подписку…");
+                ui.add_space(3.);
+                if let Some(status) = self.pending {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        label(ui, status, 13., DIM);
+                    });
+                } else if let Some(review) = self.import_review.as_ref() {
+                    match import_ui::summary(ui, review.changes, self.preferences.refresh_hours) {
+                        import_ui::Selection::Review => {}
+                        import_ui::Selection::Edit => {
+                            self.import_review = None;
+                            self.notice = None;
+                        }
+                        import_ui::Selection::Apply => {
+                            let review = self.import_review.take().expect("review shown");
+                            self.request(
+                                Message::Apply(
+                                    review,
+                                    self.preferences.method,
+                                    self.preferences.refresh_hours,
+                                ),
+                                "Сохраняю подписку…",
+                            );
+                        }
                     }
-                },
-            );
-            if let Some(status) = self.pending {
-                label(ui, status, 12., DIM);
-            }
-        });
-        if modal.should_close() && self.pending.is_none() {
-            self.import_open = false;
+                } else if import_ui::input(ui, &mut self.source) {
+                    self.request(Message::Inspect(self.source.clone()), "Проверяю подписку…");
+                }
+                if let Some((note, error)) = &self.notice {
+                    label(ui, note, 12., if *error { ALERT } else { DIM });
+                }
+            });
+        if (close || modal.should_close()) && self.pending.is_none() {
+            self.dismiss_import(ctx);
+            self.notice = None;
         }
     }
 }
 
 impl eframe::App for Orbit {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.receive();
+        self.receive(ui.ctx());
         let ctx = ui.ctx().clone();
         let area = ui.max_rect();
         ui.painter().rect_filled(area, 0, BG);
@@ -1532,4 +1679,64 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod import_flow_tests {
+    use super::*;
+    fn fixture(ctx: &Context) -> Orbit {
+        // Snapshot mode does not read Preferences or access a real subscription.
+        Orbit::new(ctx, PathBuf::new(), Some("offline-only".into()))
+    }
+    #[test]
+    fn unchanged_selected_server_keeps_latency_after_reorder() {
+        let ctx = Context::default();
+        let mut orbit = fixture(&ctx);
+        orbit.selected = Some(2);
+        let id = orbit.nodes[2].id();
+        let new = subscription::parse(b"vless://synthetic@new.example.invalid:443", &[]).unwrap();
+        let mut reordered = new.clone();
+        reordered.nodes.insert(0, orbit.nodes[2].clone());
+        orbit.replace_pool(reordered);
+        assert_eq!(orbit.selected, Some(0));
+        assert_eq!(orbit.nodes[0].id(), id);
+        assert!(matches!(
+            orbit.ping.as_slice(),
+            [Ping::Measured(76), Ping::Untested]
+        ));
+        orbit.replace_pool(new);
+        assert_eq!(orbit.selected, Some(0));
+        assert_ne!(orbit.nodes[0].id(), id);
+        assert!(matches!(orbit.ping.as_slice(), [Ping::Untested]));
+    }
+    #[test]
+    fn escape_drops_review_and_all_draft_text_without_touching_selection() {
+        let ctx = Context::default();
+        let mut orbit = fixture(&ctx);
+        orbit.import_open = true;
+        orbit.source = "vless://synthetic@new.example.invalid:443".into();
+        orbit.import_review = Some(Box::new(
+            review::Review::inspect(&orbit.source, &orbit.countries, &orbit.nodes, 1).unwrap(),
+        ));
+        let prior = orbit.nodes.iter().map(Node::id).collect::<Vec<_>>();
+        let key = eframe::egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [vec![], vec![], vec![key]] {
+            let frame = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(875., 620.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(frame, |ui| orbit.import_modal(ui.ctx()));
+        }
+        assert!(!orbit.import_open && orbit.import_review.is_none() && orbit.source.is_empty());
+        assert_eq!(orbit.nodes.iter().map(Node::id).collect::<Vec<_>>(), prior);
+        assert!(orbit.pending.is_none());
+        assert!(orbit.preferences.subscription.is_none());
+    }
 }

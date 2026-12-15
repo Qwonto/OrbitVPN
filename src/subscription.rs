@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use url::Url;
 
-const CAP: usize = 2 * 1024 * 1024;
+pub const CAP: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Deserialize)]
 pub struct Country {
@@ -47,6 +47,11 @@ pub struct Subscription {
     pub groups: Vec<Group>,
     pub nodes: Vec<Node>,
     pub rejected: usize,
+    // These are preview details only. Do not change the stored profile schema.
+    #[serde(skip)]
+    pub duplicates: usize,
+    #[serde(skip)]
+    pub over_limit: usize,
 }
 
 fn words(value: &str) -> Vec<String> {
@@ -463,14 +468,18 @@ fn from_mihomo(config: Mihomo, countries: &[Country]) -> Subscription {
     let mut names = HashMap::new();
     let mut seen = HashMap::new();
     let mut rejected = 0;
+    let mut duplicates = 0;
+    let mut over_limit = 0;
     for value in &config.proxies {
         if let Some(node) = mihomo_node(value, countries) {
             let key = node.id();
             let index = if let Some(&index) = seen.get(&key) {
+                duplicates += 1;
                 index
             } else {
                 if nodes.len() == 1000 {
-                    break;
+                    over_limit += 1;
+                    continue;
                 }
                 let index = nodes.len();
                 seen.insert(key, index);
@@ -529,6 +538,8 @@ fn from_mihomo(config: Mihomo, countries: &[Country]) -> Subscription {
         groups,
         nodes,
         rejected,
+        duplicates,
+        over_limit,
     }
 }
 
@@ -571,6 +582,8 @@ pub fn parse(bytes: &[u8], countries: &[Country]) -> Result<Subscription, String
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
     let mut rejected = 0;
+    let mut duplicates = 0;
+    let mut over_limit = 0;
     for line in content
         .lines()
         .map(str::trim)
@@ -578,7 +591,11 @@ pub fn parse(bytes: &[u8], countries: &[Country]) -> Result<Subscription, String
     {
         match Node::parse(line, countries) {
             Some(node) => {
-                if seen.insert(node.id()) && nodes.len() < 1000 {
+                if !seen.insert(node.id()) {
+                    duplicates += 1;
+                } else if nodes.len() >= 1000 {
+                    over_limit += 1;
+                } else {
                     nodes.push(node);
                 }
             }
@@ -592,6 +609,8 @@ pub fn parse(bytes: &[u8], countries: &[Country]) -> Result<Subscription, String
         groups: Vec::new(),
         nodes,
         rejected,
+        duplicates,
+        over_limit,
     })
 }
 
@@ -641,6 +660,12 @@ pub fn import(input: &str, countries: &[Country]) -> Result<Subscription, String
     parse(&content, countries)
 }
 
+#[cfg(not(windows))]
+fn subscription_hwid() -> Result<String, &'static str> {
+    Err("Для загрузки подписки требуется Windows.")
+}
+
+#[cfg(windows)]
 fn subscription_hwid() -> Result<String, &'static str> {
     use sha2::{Digest, Sha256};
     use windows_sys::Win32::System::Registry::{

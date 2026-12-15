@@ -1,5 +1,7 @@
 use crate::dns::Resolver;
+use crate::preferences::Preferences;
 use crate::probe::{self, Method};
+use crate::review::{self, Review};
 use crate::subscription::{self, Country, Node, Subscription};
 use crate::tunnel;
 use serde_json::{Value, json};
@@ -28,7 +30,8 @@ pub enum Mode {
 }
 
 pub enum Message {
-    Import(String),
+    Inspect(String),
+    Apply(Box<Review>, Method, u32),
     Connect(Box<Node>, Mode),
     Refresh(String),
     RefreshPolicy(Option<RefreshPolicy>),
@@ -45,7 +48,8 @@ pub struct Connection {
 }
 
 pub enum Event {
-    Imported(Result<Subscription, String>),
+    Inspected(Result<Box<Review>, String>),
+    Applied(Result<Preferences, String>),
     Refreshed {
         source: String,
         result: Result<Subscription, String>,
@@ -746,6 +750,7 @@ pub fn spawn(
             ctx.request_repaint();
         };
         let mut current = None::<Running>;
+        let mut revision = 0u64;
         let mut active_source = policy.as_ref().map(|value| value.source.clone());
         let mut health_at = Instant::now() + HEALTH_INTERVAL;
         let mut misses = 0;
@@ -755,19 +760,33 @@ pub fn spawn(
                     policy = new_policy;
                     continue;
                 }
-                Ok(Message::Import(source)) => {
-                    let result = subscription::import(&source, &countries);
-                    if let Ok(subscription) = &result {
-                        servers.clone_from(&subscription.nodes);
-                        active_source = Some(source.trim().to_owned());
-                        if policy
+                Ok(Message::Inspect(source)) => {
+                    let result = if current.is_some() {
+                        Err(review::BUSY.into())
+                    } else {
+                        Review::inspect(&source, &countries, &servers, revision).map(Box::new)
+                    };
+                    Event::Inspected(result)
+                }
+                Ok(Message::Apply(review, method, hours)) => {
+                    let result = review.commit(
+                        revision,
+                        current.is_some(),
+                        method,
+                        hours,
+                        Preferences::save,
+                    );
+                    if let Ok(saved) = &result {
+                        let list = saved
+                            .subscription
                             .as_ref()
-                            .is_some_and(|old| old.source != source.trim())
-                        {
-                            policy = None;
-                        }
+                            .expect("checked non-empty import");
+                        servers.clone_from(&list.nodes);
+                        active_source = Some(saved.source.clone());
+                        policy = crate::refresh_policy(saved);
+                        revision = revision.wrapping_add(1);
                     }
-                    Event::Imported(result)
+                    Event::Applied(result)
                 }
                 Ok(Message::Refresh(source)) => {
                     if active_source.as_ref().is_some_and(|old| old != &source) {
@@ -901,6 +920,10 @@ pub fn spawn(
                     }
                 }
             };
+            if matches!(&event, Event::Refreshed { result: Ok(_), .. }) {
+                // A background refresh may finish between inspection and Apply.
+                revision = revision.wrapping_add(1);
+            }
             if let Event::Connected(ref result) = event {
                 if result.is_ok() {
                     misses = 0;
